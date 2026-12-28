@@ -204,6 +204,20 @@
           <ion-item>
             <ion-button @click="promptTransactionERC20">Prompt Transaction</ion-button>
           </ion-item>
+          <details v-if="showFunding" class="ion-padding">
+            <summary>Need native USDC on Base?</summary>
+            <p>
+              Fund your own wallet in a new tab. Check the recipient, minimum
+              received and fees. Bitpont may earn a fee. Keep ETH for gas on
+              Base and POL if bridging. Return here to review your transfer.
+            </p>
+            <ion-button fill="clear" @click="reviewFunding('swap')">
+              Swap USDbC on Base via Bitpont
+            </ion-button>
+            <ion-button fill="clear" @click="reviewFunding('bridge')">
+              Bridge USDC from Polygon via Bitpont
+            </ion-button>
+          </details>
         </template>
       </template>
 
@@ -252,6 +266,7 @@ import {
 
 import {
   paste,
+  openTab,
   getSelectedNetwork,
   getSelectedAccount,
   // getSettings,
@@ -267,7 +282,7 @@ import {
   Contract,
   formatUnits,
 } from "ethers";
-import { checkTokenAmount } from "@/utils/erc20-send";
+import { baseFundingLinks, checkTokenAmount } from "@/utils/erc20-send";
 import { getTxCount, getBalance, getCurrentProvider } from "@/utils/wallet";
 import ContactsSelect from "./ContactsSelect.vue";
 import { ERC20_PARTIAL_ABI } from "@/utils/abis";
@@ -323,6 +338,7 @@ onIonViewWillEnter(async () => {
 });
 
 const balanceOfERC20 = async () => {
+  invalidateTokenCheck();
   try {
     loading.value = true;
     const provider = (await getCurrentProvider()).provider;
@@ -402,11 +418,16 @@ const promptTransaction = async () => {
   loading.value = false;
 };
 
+const fundingEnabled = import.meta.env.VITE_BASE_USDC_FUNDING === "bitpont";
+const showFunding = ref(false);
+let fundingTimer: ReturnType<typeof setTimeout> | undefined;
 let formRevision = 0;
 const checkingToken = ref(false);
 
 const invalidateTokenCheck = () => {
   formRevision++;
+  showFunding.value = false;
+  clearTimeout(fundingTimer);
 };
 
 watch(
@@ -444,8 +465,31 @@ const readTokenTransfer = async () => {
   return { ...checked, contract, token, owner, recipient, chainId, decimals, revision };
 };
 
+// A funding click checks again and can only open a fixed market or stop.
+const reviewFunding = async (choice: "swap" | "bridge") => {
+  if (!showFunding.value || checkingToken.value || loading.value) return;
+  invalidateTokenCheck();
+  checkingToken.value = true;
+  loading.value = true;
+  try {
+    const checked = await readTokenTransfer();
+    if (checked.revision !== formRevision) return;
+    const links = baseFundingLinks(fundingEnabled, checked);
+    if (links) openTab(links[choice]);
+  } catch {
+    currentBalanceERC20.value = null;
+    alertTitle.value = "Error";
+    alertMsg.value = "Could not verify the USDC balance on Base";
+    alertOpen.value = true;
+  } finally {
+    checkingToken.value = false;
+    loading.value = false;
+  }
+};
+
 const promptTransactionERC20 = async () => {
   if (checkingToken.value || loading.value) return;
+  invalidateTokenCheck();
   alertTitle.value = "Error";
   if (
     sendTo.value?.toLocaleLowerCase() ===
@@ -478,6 +522,10 @@ const promptTransactionERC20 = async () => {
       return;
     }
     if (checked.insufficient) {
+      if (baseFundingLinks(fundingEnabled, checked)) {
+        showFunding.value = true;
+        fundingTimer = setTimeout(invalidateTokenCheck, 30000);
+      }
       alertOpen.value = true;
       alertMsg.value = "Insufficient balance";
       loading.value = false;
