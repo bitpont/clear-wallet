@@ -195,7 +195,8 @@
           <ion-item>
             <ion-input
               aria-label="Amount (e.g. 1.2)"
-              type="number"
+              type="text"
+              inputmode="decimal"
               v-model="erc20Amount"
             ></ion-input>
           </ion-item>
@@ -228,7 +229,7 @@
 </template>
 
 <script lang="ts" setup>
-import { ref, Ref } from "vue";
+import { ref, Ref, watch } from "vue";
 import {
   IonContent,
   IonHeader,
@@ -242,6 +243,7 @@ import {
   IonAlert,
   IonIcon,
   onIonViewWillEnter,
+  onIonViewWillLeave,
   IonLoading,
   modalController,
   IonSegmentButton,
@@ -264,8 +266,8 @@ import {
   parseEther,
   Contract,
   formatUnits,
-  parseUnits,
 } from "ethers";
+import { checkTokenAmount } from "@/utils/erc20-send";
 import { getTxCount, getBalance, getCurrentProvider } from "@/utils/wallet";
 import ContactsSelect from "./ContactsSelect.vue";
 import { ERC20_PARTIAL_ABI } from "@/utils/abis";
@@ -277,7 +279,7 @@ const alertMsg = ref("");
 const alertTitle = ref("Error");
 const loading = ref(true);
 const amount = ref(0);
-const erc20Amount = ref(0);
+const erc20Amount = ref("");
 const selectedNetwork = (ref(null) as unknown) as Ref<Network>;
 const selectedAccount = (ref(null) as unknown) as Ref<Account>;
 const currentBalance = ref(0);
@@ -400,7 +402,50 @@ const promptTransaction = async () => {
   loading.value = false;
 };
 
+let formRevision = 0;
+const checkingToken = ref(false);
+
+const invalidateTokenCheck = () => {
+  formRevision++;
+};
+
+watch(
+  [erc20, erc20Amount, sendTo, currentSegment, selectedNetwork, selectedAccount],
+  invalidateTokenCheck,
+  { flush: "sync" }
+);
+onIonViewWillLeave(invalidateTokenCheck);
+
+const readTokenTransfer = async () => {
+  const revision = formRevision;
+  const token = erc20.value;
+  const recipient = sendTo.value;
+  const text = erc20Amount.value;
+  const owner = selectedAccount.value.address;
+  const { chainId, rpc } = selectedNetwork.value;
+  const { provider, network } = await getCurrentProvider();
+  if (network.chainId !== chainId || network.rpc !== rpc) throw new Error("Network changed");
+
+  const contract = new Contract(token, ERC20_PARTIAL_ABI, provider);
+  const [decimals, balance, actualChain] = await Promise.all([
+    contract.decimals(),
+    contract.balanceOf(owner),
+    provider.send("eth_chainId", []),
+  ]);
+  const [account, active] = await Promise.all([getSelectedAccount(), getSelectedNetwork()]);
+  if (
+    revision !== formRevision || currentSegment.value !== "erc20" ||
+    active?.chainId !== chainId || active?.rpc !== rpc ||
+    BigInt(actualChain) !== BigInt(chainId) || account?.address !== owner
+  ) throw new Error("Wallet or form changed");
+
+  const checked = checkTokenAmount(text, decimals, balance);
+  currentBalanceERC20.value = Number(formatUnits(balance, decimals));
+  return { ...checked, contract, token, owner, recipient, chainId, decimals, revision };
+};
+
 const promptTransactionERC20 = async () => {
+  if (checkingToken.value || loading.value) return;
   alertTitle.value = "Error";
   if (
     sendTo.value?.toLocaleLowerCase() ===
@@ -423,48 +468,39 @@ const promptTransactionERC20 = async () => {
     return;
   }
 
-  if (erc20Amount.value <= 0) {
-    alertOpen.value = true;
-    alertMsg.value = "Amount must be greater than 0";
-    return;
-  }
-
-  // get current erc 20 balance
-  try {
-    const balance = await balanceOfERC20();
-    if (balance === null) {
-      throw new Error("Invalid ERC20 address or balance");
-    }
-  } catch (e) {
-    alertOpen.value = true;
-    alertMsg.value = "Invalid ERC20 address or balance";
-  }
-
-  if (Number(amount.value) >= Number(currentBalanceERC20.value)) {
-    alertOpen.value = true;
-    alertMsg.value = "Insufficient balance";
-    return;
-  }
-
+  checkingToken.value = true;
   loading.value = true;
   let tx;
   try {
-    const provider = (await getCurrentProvider()).provider;
-    const erc20Contract = new Contract(erc20.value, ERC20_PARTIAL_ABI, provider);
-    const decimals = await erc20Contract.decimals();
-    const value = parseUnits(erc20Amount.value.toString(), decimals).toString();
+    const checked = await readTokenTransfer();
+    if (checked.revision !== formRevision) {
+      loading.value = false;
+      return;
+    }
+    if (checked.insufficient) {
+      alertOpen.value = true;
+      alertMsg.value = "Insufficient balance";
+      loading.value = false;
+      return;
+    }
     tx = {
-      from: selectedAccount.value.address,
-      to: erc20.value,
+      from: checked.owner,
+      to: checked.token,
       gasLimit: "0x0",
       gasPrice: "0x0",
-      data: erc20Contract.interface.encodeFunctionData("transfer", [sendTo.value, value]),
+      data: checked.contract.interface.encodeFunctionData("transfer", [
+        checked.recipient,
+        checked.value,
+      ]),
     };
-  } catch (e) {
+  } catch {
+    currentBalanceERC20.value = null;
     alertOpen.value = true;
-    alertMsg.value = "Error populating transaction";
+    alertMsg.value = "Check the token, amount, balance and active wallet network";
     loading.value = false;
     return;
+  } finally {
+    checkingToken.value = false;
   }
 
   const result = (await walletPromptSendTx(tx)) as {
@@ -479,8 +515,7 @@ const promptTransactionERC20 = async () => {
     alertTitle.value = "OK";
     alertOpen.value = true;
     alertMsg.value = "Transaction sent successfully";
-    currentBalanceERC20.value =
-      Number(currentBalanceERC20.value) - Number(erc20Amount.value);
+    currentBalanceERC20.value = null;
   }
 
   loadingSend.value = false;
